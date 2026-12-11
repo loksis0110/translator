@@ -12,7 +12,9 @@ import queue
 import re
 import sys
 import threading
+import ssl
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,19 +30,46 @@ CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 HISTORY_PATH = os.path.join(APP_DIR, "history.json")
 HISTORY_LIMIT = 200
 
-PROXYAPI_URL = "https://openai.api.proxyapi.ru/v1/chat/completions"
 GOOGLE_URL = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t"
-
-MODELS = [
-    "anthropic/claude-haiku-5-5",    # быстро и дёшево — по умолчанию
-    "anthropic/claude-sonnet-5-5",   # максимум качества
-    "openai/gpt-5.2",
-    "openai/gpt-4.1-mini",
+GIGA_OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+GIGA_CHAT_URLS = [
+    "https://api.giga.chat/v1/chat/completions",                 # новый адрес (с июля 2026)
+    "https://gigachat.devices.sberbank.ru/api/v1/chat/completions",  # прежний адрес
 ]
 
+# Сервисы перевода. Первая модель в списке — по умолчанию.
+PROVIDERS = {
+    "proxyapi": {
+        "title": "ProxyAPI",
+        "urls": ["https://openai.api.proxyapi.ru/v1/chat/completions"],
+        "models": ["anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5-5", "openai/gpt-5.2", "openai/gpt-4.1-mini"],
+        "hint": "proxyapi.ru → Ключи API → создать ключ",
+    },
+    "aitunnel": {
+        "title": "AITunnel",
+        "urls": ["https://api.aitunnel.ru/v1/chat/completions", "https://ru-api.aitunnel.ru/v1/chat/completions"],
+        "models": ["claude-haiku-5.5", "claude-sonnet-5.5", "gpt-5.2", "gpt-5-mini", "deepseek-v4-flash"],
+        "hint": "aitunnel.ru → ключ вида sk-aitunnel-…",
+    },
+    "gigachat": {
+        "title": "GigaChat (бесплатно)",
+        "urls": GIGA_CHAT_URLS,
+        "models": ["GigaChat-2-Max", "GigaChat-2-Pro", "GigaChat-2"],
+        "hint": "developers.sber.ru → Studio → проект GigaChat API → «Ключ авторизации»",
+    },
+    "google": {
+        "title": "Только Google (без ключа)",
+        "urls": [],
+        "models": [],
+        "hint": "Ключ не нужен. Стили перевода работают только с нейросетью.",
+    },
+}
+PROVIDER_ORDER = ["proxyapi", "aitunnel", "gigachat", "google"]
+
 DEFAULTS = {
-    "api_key": "",
-    "model": MODELS[0],
+    "provider": "proxyapi",
+    "keys": {},
+    "models": {},
     "style": "normal",
     "hotkey": "ctrl+shift+t",
     "google_fallback": True,
@@ -115,31 +144,42 @@ def clean_result(result, source):
     return s
 
 
-def _post_json(url, payload, headers, timeout=40):
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST")
-    req.add_header("Content-Type", "application/json")
+HTTP_ERRORS = {
+    400: "неверный запрос",
+    401: "неверный ключ",
+    402: "закончились деньги на балансе",
+    403: "доступ запрещён (проверь ключ)",
+    404: "модель или адрес не найдены — проверь модель в ⚙",
+    429: "слишком много запросов, подожди немного",
+}
+
+
+def _request(url, body, headers, timeout=40, ctx=None):
+    req = urllib.request.Request(url, data=body, method="POST")
     for k, v in headers.items():
         req.add_header(k, v)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")
-        messages = {
-            400: "неверный запрос",
-            401: "неверный ключ ProxyAPI",
-            402: "закончились деньги на балансе ProxyAPI",
-            403: "доступ запрещён (проверь ключ)",
-            404: "модель не найдена — проверь название в ⚙",
-            429: "слишком много запросов, подожди немного",
-        }
-        msg = messages.get(e.code, "ошибка сервера %s" % e.code)
-        raise TranslateError(msg, e.code, body)
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise TranslateError("нет соединения с ProxyAPI")
+        text = e.read().decode("utf-8", "replace")
+        raise TranslateError(HTTP_ERRORS.get(e.code, "ошибка сервера %s" % e.code), e.code, text)
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
+            raise TranslateError("ошибка сертификата", "ssl")
+        raise TranslateError("нет соединения с сервером", "net")
+    except ssl.SSLCertVerificationError:
+        raise TranslateError("ошибка сертификата", "ssl")
+    except (TimeoutError, OSError):
+        raise TranslateError("нет соединения с сервером", "net")
     except ValueError:
         raise TranslateError("непонятный ответ сервера")
+
+
+def _post_json(url, payload, headers, timeout=40, ctx=None):
+    h = {"Content-Type": "application/json"}
+    h.update(headers)
+    return _request(url, json.dumps(payload).encode("utf-8"), h, timeout, ctx)
 
 
 def extract_ai_text(data):
@@ -154,18 +194,102 @@ def extract_ai_text(data):
     return str(content)
 
 
-def translate_ai(text, style, api_key, model):
-    payload = {"model": model, "messages": build_messages(text, style), "temperature": 0.3}
-    headers = {"Authorization": "Bearer " + api_key}
+def chat_request(urls, payload, headers, ctx=None, try_next=("net", 404)):
+    """Отправляет запрос; при обрыве связи пробует запасные адреса,
+    при ошибке из-за temperature — повторяет без неё."""
+    last = None
+    for url in urls:
+        try:
+            try:
+                return _post_json(url, payload, headers, ctx=ctx)
+            except TranslateError as e:
+                if e.status == 400 and "temperature" in e.body.lower() and "temperature" in payload:
+                    p = dict(payload)
+                    p.pop("temperature")
+                    return _post_json(url, p, headers, ctx=ctx)
+                raise
+        except TranslateError as e:
+            last = e
+            if e.status not in try_next:
+                raise
+    raise last or TranslateError("нет адреса сервера")
+
+
+# --- GigaChat: ключ авторизации → токен доступа (живёт 30 минут) ---
+
+_giga_tokens = {}
+_giga_insecure = False  # у Сбера сертификат Минцифры; если его нет в Windows — работаем без проверки
+
+
+def _giga_ctx():
+    if not _giga_insecure:
+        return None
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _giga_call(fn):
+    global _giga_insecure
     try:
-        data = _post_json(PROXYAPI_URL, payload, headers)
+        return fn()
     except TranslateError as e:
-        # некоторые модели не принимают temperature — повторяем без неё
-        if e.status == 400 and "temperature" in e.body.lower():
-            payload.pop("temperature", None)
-            data = _post_json(PROXYAPI_URL, payload, headers)
-        else:
+        if e.status == "ssl" and not _giga_insecure:
+            _giga_insecure = True
+            return fn()
+        raise
+
+
+def giga_token(auth_key, force=False):
+    auth_key = re.sub(r"^\s*basic\s+", "", auth_key, flags=re.I).strip()
+    cached = _giga_tokens.get(auth_key)
+    if cached and not force and cached[1] - 60 > time.time():
+        return cached[0]
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+        "RqUID": str(uuid.uuid4()),
+        "Authorization": "Basic " + auth_key,
+    }
+    body = urllib.parse.urlencode({"scope": "GIGACHAT_API_PERS"}).encode("utf-8")
+    try:
+        data = _giga_call(lambda: _request(GIGA_OAUTH_URL, body, headers, 20, _giga_ctx()))
+    except TranslateError as e:
+        if e.status in (400, 401, 403):
+            raise TranslateError("неверный ключ авторизации GigaChat", e.status, e.body)
+        raise
+    token = data.get("access_token")
+    if not token:
+        raise TranslateError("GigaChat не выдал токен")
+    exp = data.get("expires_at") or 0
+    exp = exp / 1000.0 if exp > 1e11 else (exp or time.time() + 1500)
+    _giga_tokens[auth_key] = (token, exp)
+    return token
+
+
+def translate_gigachat(text, style, auth_key, model):
+    payload = {"model": model, "messages": build_messages(text, style), "temperature": 0.3}
+
+    def go(force):
+        headers = {"Authorization": "Bearer " + giga_token(auth_key, force), "Accept": "application/json"}
+        return _giga_call(lambda: chat_request(GIGA_CHAT_URLS, payload, headers, _giga_ctx(),
+                                               try_next=("net", 403, 404)))
+    try:
+        data = go(False)
+    except TranslateError as e:
+        if e.status != 401:
             raise
+        data = go(True)  # токен протух — берём новый
+    return clean_result(extract_ai_text(data), text)
+
+
+def translate_ai(text, style, provider, api_key, model):
+    if provider == "gigachat":
+        return translate_gigachat(text, style, api_key, model)
+    p = PROVIDERS[provider]
+    payload = {"model": model, "messages": build_messages(text, style), "temperature": 0.3}
+    data = chat_request(p["urls"], payload, {"Authorization": "Bearer " + api_key})
     return clean_result(extract_ai_text(data), text)
 
 
@@ -197,16 +321,19 @@ def short_model(model):
     return model.split("/")[-1]
 
 
-def do_translation(text, style, api_key, model, fallback):
+def do_translation(text, style, provider, api_key, model, fallback):
     """Возвращает (перевод, движок, заметка-предупреждение или '')."""
+    if provider == "google":
+        return translate_google(text), "Google", ""
+    title = PROVIDERS[provider]["title"].split(" (")[0]
     if api_key:
         try:
-            return translate_ai(text, style, api_key, model), short_model(model), ""
+            return translate_ai(text, style, provider, api_key, model), short_model(model), ""
         except TranslateError as e:
             if not fallback:
-                raise
-            return translate_google(text), "Google", "ИИ: %s → перевёл Google" % e
-    return translate_google(text), "Google", "Нет ключа ProxyAPI — перевёл Google (добавь ключ в ⚙)"
+                raise TranslateError("%s: %s" % (title, e))
+            return translate_google(text), "Google", "%s: %s → перевёл Google" % (title, e)
+    return translate_google(text), "Google", "Нет ключа %s — перевёл Google (добавь ключ в ⚙)" % title
 
 
 # ------------------------------------------------------- горячая клавиша ---
@@ -307,12 +434,29 @@ def save_json(path, data):
 
 def load_config():
     cfg = dict(DEFAULTS)
+    cfg["keys"], cfg["models"] = {}, {}
     data = load_json(CONFIG_PATH, {})
     if isinstance(data, dict):
         cfg.update({k: v for k, v in data.items() if k in DEFAULTS})
+        # перенос настроек из первой версии (был только ProxyAPI)
+        if data.get("api_key") and not cfg["keys"].get("proxyapi"):
+            cfg["keys"] = dict(cfg["keys"], proxyapi=data["api_key"])
+        if data.get("model") and not cfg["models"].get("proxyapi"):
+            cfg["models"] = dict(cfg["models"], proxyapi=data["model"])
+    if not isinstance(cfg["keys"], dict):
+        cfg["keys"] = {}
+    if not isinstance(cfg["models"], dict):
+        cfg["models"] = {}
+    if cfg["provider"] not in PROVIDERS:
+        cfg["provider"] = "proxyapi"
     if cfg["style"] not in STYLE_TITLES:
         cfg["style"] = "normal"
     return cfg
+
+
+def provider_model(cfg, provider):
+    models = PROVIDERS[provider]["models"]
+    return (cfg["models"].get(provider) or (models[0] if models else "")).strip()
 
 
 def resource(name):
@@ -522,13 +666,14 @@ class App:
         self.busy = True
         self.btn.configure(text="Перевожу…", state="disabled", cursor="watch")
         self.set_status("Перевожу…", MUTED)
-        args = (text, self.cfg["style"], (self.cfg.get("api_key") or "").strip(),
-                (self.cfg.get("model") or MODELS[0]).strip(), bool(self.cfg.get("google_fallback", True)))
+        prov = self.cfg["provider"]
+        args = (text, self.cfg["style"], prov, (self.cfg["keys"].get(prov) or "").strip(),
+                provider_model(self.cfg, prov), bool(self.cfg.get("google_fallback", True)))
         threading.Thread(target=self.worker, args=args, daemon=True).start()
 
-    def worker(self, text, style, key, model, fallback):
+    def worker(self, text, style, prov, key, model, fallback):
         try:
-            result, engine, note = do_translation(text, style, key, model, fallback)
+            result, engine, note = do_translation(text, style, prov, key, model, fallback)
             self.q.put(("done", text, result, engine, note, style))
         except TranslateError as e:
             self.q.put(("error", str(e)))
@@ -868,70 +1013,125 @@ class App:
             self.bind_edit_keys(e)
             return e
 
-        key_var = tk.StringVar(value=self.cfg.get("api_key", ""))
-        model_var = tk.StringVar(value=self.cfg.get("model", MODELS[0]))
+        model_notes = {
+            "proxyapi": "haiku — быстро и дёшево · sonnet / gpt-5.2 — максимум качества",
+            "aitunnel": "haiku — быстро и дёшево · sonnet / gpt-5.2 — максимум качества",
+            "gigachat": "Max — лучший английский · Pro и 2 — быстрее",
+            "google": "",
+        }
+        state = {"prov": self.cfg["provider"], "keys": dict(self.cfg["keys"]), "models": dict(self.cfg["models"])}
+        title_to_prov = {PROVIDERS[p]["title"]: p for p in PROVIDER_ORDER}
+
+        prov_var = tk.StringVar(value=PROVIDERS[state["prov"]]["title"])
+        key_var = tk.StringVar()
+        model_var = tk.StringVar()
         hk_var = tk.StringVar(value=self.cfg.get("hotkey", DEFAULTS["hotkey"]))
         fb_var = tk.BooleanVar(value=bool(self.cfg.get("google_fallback", True)))
         show_var = tk.BooleanVar(value=False)
 
-        label("Ключ ProxyAPI (proxyapi.ru → Ключи API)", 0, top=14)
-        key_entry = entry(key_var, 1, show="•")
+        label("Сервис перевода", 0, top=14)
+        prov_cb = ttk.Combobox(w, textvariable=prov_var, state="readonly", font=(FONT, 10), width=40,
+                               values=[PROVIDERS[p]["title"] for p in PROVIDER_ORDER])
+        prov_cb.grid(row=1, column=0, padx=14, sticky="ew", ipady=2)
+        hint = tk.Label(w, text="", bg=BG, fg=MUTED, font=(FONT, 8), wraplength=self.px(380), justify="left")
+        hint.grid(row=2, column=0, **pad)
+
+        key_label = tk.Label(w, text="Ключ", bg=BG, fg=MUTED, font=(FONT, 9))
+        key_label.grid(row=3, column=0, pady=(10, 2), **pad)
+        key_entry = entry(key_var, 4, show="•")
         tk.Checkbutton(w, text="показать ключ", variable=show_var, bg=BG, fg=MUTED, selectcolor=PANEL,
                        activebackground=BG, activeforeground=TEXT, font=(FONT, 9), bd=0, highlightthickness=0,
                        command=lambda: key_entry.configure(show="" if show_var.get() else "•")
-                       ).grid(row=2, column=0, **pad)
+                       ).grid(row=5, column=0, **pad)
 
-        label("Модель (можно вписать свою)", 3)
-        cb = ttk.Combobox(w, textvariable=model_var, values=MODELS, font=(FONT, 10), width=40)
-        cb.grid(row=4, column=0, padx=14, sticky="ew", ipady=2)
-        tk.Label(w, text="haiku — быстро и дёшево · sonnet / gpt-5.2 — максимум качества",
-                 bg=BG, fg=MUTED, font=(FONT, 8)).grid(row=5, column=0, **pad)
+        label("Модель (можно вписать свою)", 6)
+        model_cb = ttk.Combobox(w, textvariable=model_var, font=(FONT, 10), width=40)
+        model_cb.grid(row=7, column=0, padx=14, sticky="ew", ipady=2)
+        model_note = tk.Label(w, text="", bg=BG, fg=MUTED, font=(FONT, 8))
+        model_note.grid(row=8, column=0, **pad)
 
-        label("Горячая клавиша вызова окна (например ctrl+shift+t, alt+q, ctrl+alt+f2)", 6)
-        entry(hk_var, 7)
+        label("Горячая клавиша вызова окна (например ctrl+shift+t, alt+q, ctrl+alt+f2)", 9)
+        entry(hk_var, 10)
 
-        tk.Checkbutton(w, text="Если ИИ недоступен — переводить через Google", variable=fb_var, bg=BG, fg=TEXT,
-                       selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=(FONT, 9), bd=0,
-                       highlightthickness=0).grid(row=8, column=0, pady=(12, 0), **pad)
+        tk.Checkbutton(w, text="Если нейросеть недоступна — переводить через Google", variable=fb_var, bg=BG,
+                       fg=TEXT, selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=(FONT, 9),
+                       bd=0, highlightthickness=0).grid(row=11, column=0, pady=(12, 0), **pad)
 
         self.settings_status = tk.Label(w, text="", bg=BG, fg=MUTED, font=(FONT, 9), wraplength=self.px(380),
                                         justify="left")
-        self.settings_status.grid(row=9, column=0, pady=(8, 0), **pad)
+        self.settings_status.grid(row=12, column=0, pady=(8, 0), **pad)
 
         btns = tk.Frame(w, bg=BG)
-        btns.grid(row=10, column=0, padx=14, pady=(8, 14), sticky="ew")
+        btns.grid(row=13, column=0, padx=14, pady=(8, 14), sticky="ew")
+
+        def remember_fields():
+            p = state["prov"]
+            if p != "google":
+                state["keys"][p] = key_var.get().strip()
+                state["models"][p] = model_var.get().strip()
+
+        def load_fields():
+            p = state["prov"]
+            info = PROVIDERS[p]
+            hint.configure(text=info["hint"])
+            key_label.configure(text="Ключ авторизации GigaChat" if p == "gigachat" else "Ключ " + info["title"])
+            key_var.set(state["keys"].get(p, ""))
+            model_cb.configure(values=info["models"])
+            model_var.set(state["models"].get(p) or (info["models"][0] if info["models"] else ""))
+            model_note.configure(text=model_notes.get(p, ""))
+            st = "disabled" if p == "google" else "normal"
+            key_entry.configure(state=st)
+            model_cb.configure(state=st)
+            self.settings_status.configure(text="")
+
+        def on_provider(_e=None):
+            remember_fields()
+            state["prov"] = title_to_prov.get(prov_var.get(), "proxyapi")
+            load_fields()
+
+        prov_cb.bind("<<ComboboxSelected>>", on_provider)
+        load_fields()
 
         def test():
-            k, m = key_var.get().strip(), model_var.get().strip()
-            if not k:
-                self.show_test_result(False, "Сначала вставь ключ")
-                return
+            remember_fields()
+            p = state["prov"]
+            if p == "google":
+                k, m = "", ""
+            else:
+                k, m = state["keys"].get(p, ""), state["models"].get(p, "")
+                if not k:
+                    self.show_test_result(False, "Сначала вставь ключ")
+                    return
             self.settings_status.configure(text="Проверяю…", fg=MUTED)
 
             def run():
                 try:
-                    res = translate_ai("Привет! Как дела?", "casual", k, m)
+                    if p == "google":
+                        res = translate_google("Привет! Как дела?")
+                    else:
+                        res = translate_ai("Привет! Как дела?", "casual", p, k, m)
                     self.q.put(("test", True, "Работает ✓  «Привет! Как дела?» → %s" % res))
                 except TranslateError as e:
                     self.q.put(("test", False, "Ошибка: %s" % e))
             threading.Thread(target=run, daemon=True).start()
 
         def save():
+            remember_fields()
             new_hk = hk_var.get().strip().lower()
-            msg, color = "Сохранено ✓", OK
             if IS_WIN and new_hk != self.cfg.get("hotkey"):
                 ok, err = self.apply_hotkey(new_hk)
                 if not ok:
                     self.apply_hotkey(self.cfg.get("hotkey", DEFAULTS["hotkey"]))
                     self.settings_status.configure(text="Горячая клавиша: " + err, fg=ERR)
                     return
-            self.cfg.update({"api_key": key_var.get().strip(), "model": model_var.get().strip() or MODELS[0],
+            self.cfg.update({"provider": state["prov"], "keys": state["keys"], "models": state["models"],
                              "hotkey": new_hk, "google_fallback": bool(fb_var.get())})
             save_json(CONFIG_PATH, self.cfg)
-            self.settings_status.configure(text=msg, fg=color)
-            self.set_status("Настройки сохранены ✓", OK)
+            self.settings_status.configure(text="Сохранено ✓  Сейчас переводит: " + PROVIDERS[state["prov"]]["title"],
+                                           fg=OK)
+            self.set_status("Сервис: %s ✓" % PROVIDERS[state["prov"]]["title"], OK)
 
-        self.flat_button(btns, "Проверить ключ", test).pack(side="left")
+        self.flat_button(btns, "Проверить", test).pack(side="left")
         tk.Button(btns, text="Сохранить", command=save, bg=ACCENT, fg="white", activebackground=ACCENT_HOVER,
                   activeforeground="white", relief="flat", bd=0, highlightthickness=0, padx=16, pady=3,
                   cursor="hand2", font=(FONT, 9, "bold")).pack(side="right")
