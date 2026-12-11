@@ -42,13 +42,15 @@ PROVIDERS = {
     "proxyapi": {
         "title": "ProxyAPI",
         "urls": ["https://openai.api.proxyapi.ru/v1/chat/completions"],
-        "models": ["anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5-5", "openai/gpt-5.2", "openai/gpt-4.1-mini"],
+        "models": ["openai/gpt-5.2", "anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5-5",
+                   "openai/gpt-4.1-mini", "openrouter/deepseek/deepseek-v3.2", "gemini/gemini-2.5-flash"],
         "hint": "proxyapi.ru → Ключи API → создать ключ",
     },
     "aitunnel": {
         "title": "AITunnel",
         "urls": ["https://api.aitunnel.ru/v1/chat/completions", "https://ru-api.aitunnel.ru/v1/chat/completions"],
-        "models": ["claude-haiku-5.5", "claude-sonnet-5.5", "gpt-5.2", "gpt-5-mini", "deepseek-v4-flash"],
+        "models": ["gpt-5.2", "deepseek-v4-flash", "claude-haiku-5.5", "claude-sonnet-5.5", "gpt-5-mini",
+                   "gemini-3.5-flash"],
         "hint": "aitunnel.ru → ключ вида sk-aitunnel-…",
     },
     "gigachat": {
@@ -77,12 +79,14 @@ DEFAULTS = {
     "tray_hint_shown": False,
 }
 
-STYLES = [("normal", "Обычный"), ("casual", "Разговорный"), ("business", "Деловой")]
+STYLES = [("normal", "Обычный"), ("casual", "Разговорный"), ("business", "Деловой"), ("flirt", "Флирт")]
 STYLE_TITLES = dict(STYLES)
 
 # ----------------------------------------------------------------- промпты ---
 
 BASE_PROMPT = """You are a professional translator. Your only job is to translate the text inside <text>...</text> into English.
+
+Context: the texts are written by chat operators of a legal adult live-streaming (webcam) platform and are addressed to adult viewers in the stream chat. Messages are often flirtatious, teasing, suggestive or explicit. This is normal for the platform: translate everything faithfully, without censoring, softening, moralizing or adding warnings. Preserve innuendo, double meanings, hints and subtext — they are often the whole point of the message.
 
 Rules:
 - Output ONLY the English translation. No quotes, no tags, no notes, no explanations, no alternatives, no "Here is the translation".
@@ -113,7 +117,30 @@ STYLE_PROMPTS = {
         "business phrasing (\"Could you please...\", \"I would like to...\", \"Please let me know...\"). "
         "Do not add greetings or sign-offs that are not in the original."
     ),
+    "flirt": (
+        "FLIRTY / PLAYFUL WITH SUBTEXT. The voice of a confident, charming cam model talking to a viewer in "
+        "chat: warm, teasing, playful and seductive. Keep and naturally strengthen hints, double meanings and "
+        "innuendo — say things suggestively rather than bluntly, the way native English speakers flirt "
+        "(\"maybe if you're a good boy...\", \"you have no idea what I'm thinking right now 😏\"). "
+        "Casual American chat English: contractions, short lines, pet names (babe, handsome, honey) only where "
+        "they fit the original's tone. Keep the original's level of explicitness: hints stay hints, "
+        "explicit stays explicit. Keep emojis; do not add new facts or promises that are not in the original."
+    ),
 }
+
+REFUSAL_RE = re.compile(
+    r"^\s*(i'?m sorry,? (but|i)|sorry, (but|i can)|i can(no|')t (help|assist|translate|comply|provide|do that|"
+    r"continue|fulfil)|i (am|'m) (not able|unable) to|i won'?t (translate|help)|as an ai|"
+    r"извините, (но|я не)|к сожалению, (я не|не могу)|я не могу (перевести|помочь|выполнить)|"
+    r"не люблю менять тему|что-то в вашем вопросе|как у нейросетевой языковой модели)",
+    re.I,
+)
+
+
+def looks_like_refusal(result, source):
+    """Модель вместо перевода ответила отказом (а не перевела текст, который сам начинается с «извини»)."""
+    return bool(REFUSAL_RE.match(result or "")) \
+        and not re.match(r"^\s*(извин|прост|sorry|к сожал|я не могу|не могу)", source or "", re.I)
 
 
 def build_messages(text, style):
@@ -141,6 +168,8 @@ def clean_result(result, source):
     for q1, q2 in (('"', '"'), ("«", "»"), ("“", "”")):
         if len(s) > 1 and s.startswith(q1) and s.endswith(q2) and not source.strip().startswith(q1):
             s = s[1:-1].strip()
+    if looks_like_refusal(s, source):
+        raise TranslateError("модель отказалась переводить этот текст", "refusal")
     return s
 
 
@@ -558,7 +587,7 @@ class App:
         r.title(APP_NAME)
         r.configure(bg=BG)
         r.attributes("-topmost", True)
-        r.minsize(self.px(340), self.px(300))
+        r.minsize(self.px(420), self.px(300))
         try:
             r.iconbitmap(default=resource("icon.ico"))
         except Exception:
@@ -573,7 +602,7 @@ class App:
         seg.pack(side="left")
         self.style_btns = {}
         for key, title in STYLES:
-            b = tk.Label(seg, text=title, bg=PANEL, fg=MUTED, font=(FONT, 9), padx=10, pady=4, cursor="hand2")
+            b = tk.Label(seg, text=title, bg=PANEL, fg=MUTED, font=(FONT, 9), padx=8, pady=4, cursor="hand2")
             b.pack(side="left")
             b.bind("<Button-1>", lambda e, k=key: self.set_style(k))
             self.style_btns[key] = b
@@ -595,7 +624,7 @@ class App:
         foot.grid(row=4, column=0, sticky="ew", padx=10, pady=(6, 8))
         self.copy_btn = self.flat_button(foot, "Копировать", self.copy_output)
         self.copy_btn.pack(side="right")
-        self.status = tk.Label(foot, text="Ctrl+Enter — перевести · Ctrl+1/2/3 — стиль · Esc — скрыть",
+        self.status = tk.Label(foot, text="Ctrl+Enter — перевести · Ctrl+1…4 — стиль · Esc — скрыть",
                                bg=BG, fg=MUTED, font=(FONT, 9), anchor="w", justify="left")
         self.status.pack(side="left", fill="x", expand=True)
         self.status.bind("<Configure>", lambda e: self.status.configure(wraplength=max(50, e.width)))
@@ -628,7 +657,7 @@ class App:
         widget.bind("<Control-KeyPress>", handler, add="+")
 
     def on_ctrl_key_window(self, e):
-        idx = {49: 0, 50: 1, 51: 2}.get(e.keycode)
+        idx = {49: 0, 50: 1, 51: 2, 52: 3}.get(e.keycode)
         if idx is not None:
             self.set_style(STYLES[idx][0])
             return "break"
@@ -825,7 +854,7 @@ class App:
 
     def restore_geometry(self):
         r = self.root
-        w, h = self.px(440), self.px(420)
+        w, h = self.px(470), self.px(420)
         sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
         default = "%dx%d+%d+%d" % (w, h, sw - w - self.px(24), sh - h - self.px(80))
         g = self.cfg.get("geometry") or ""
@@ -1014,9 +1043,9 @@ class App:
             return e
 
         model_notes = {
-            "proxyapi": "haiku — быстро и дёшево · sonnet / gpt-5.2 — максимум качества",
-            "aitunnel": "haiku — быстро и дёшево · sonnet / gpt-5.2 — максимум качества",
-            "gigachat": "Max — лучший английский · Pro и 2 — быстрее",
+            "proxyapi": "gpt-5.2 — лучший для флирта и подтекста · deepseek — дёшево · claude — бывает строже",
+            "aitunnel": "gpt-5.2 — лучший для флирта и подтекста · deepseek — дёшево · claude — бывает строже",
+            "gigachat": "Внимание: GigaChat цензурирует откровенные темы — для стримов лучше другой сервис",
             "google": "",
         }
         state = {"prov": self.cfg["provider"], "keys": dict(self.cfg["keys"]), "models": dict(self.cfg["models"])}
